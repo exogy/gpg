@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+
+# This script checks if my GPG public key has changed, and (if so) uploads a
+# new version to https://keys.exo.gy and keyservers.
+
+key_id=
+identity='exogy <me@exo.gy>'
+keyservers=('hkps://keyserver.ubuntu.com' 'hkps://keys.openpgp.org')
+
+# Error out.
+fatal ()
+{
+	local ansi_error=$'\x1b[38;5;196m\x1b[1m' ansi_reset=$'\x1b[0m'
+
+	printf '%s' "${ansi_error}[[ ERROR ]]$ansi_reset " >&2
+	printf '%s\n' "$*" >&2
+	exit 1
+}
+
+# Print warning message.
+warn ()
+{
+	local ansi_warn=$'\x1b[38;5;166m' ansi_reset=$'\x1b[0m'
+
+	printf '%s' "${ansi_warn}[[ WARNING ]]$ansi_reset  " >&2
+	printf '%s\n' "$*" >&2
+
+	return 0
+}
+
+# Print info message.
+info ()
+{
+	local ansi_info=$'\x1b[38;5;33m\x1b[1m' ansi_reset=$'\x1b[0m'
+
+	printf '%s' "${ansi_info}[[ INFO ]]$ansi_reset  " >&2
+	printf '%s\n' "$*" >&2
+
+	return 0
+}
+
+# Check the script is running in a GitHub actions workflow, the correct
+# environment variables have been passed in, and the Git tree is clean.
+check_environment ()
+{
+	local required_files=('./scripts/assets/wrangler.jsonc')
+	local required_files+=('./scripts/assets/_headers' './exogy.asc')
+	info 'Checking environment...'
+
+	# If the script is not running in a GitHub Actions context, error out.
+	[[ "$GITHUB_ACTIONS" != 'true' ]] && fatal 'This script can only be' \
+		'executed from within a GitHub Actions workflow.'
+
+	# If the GITHUB_REF_NAME variable is not set, or does not refer to the
+	# 'main' branch, error out.
+	[[ -z "$GITHUB_REF_NAME" ]] && fatal 'GITHUB_REF_NAME environment' \
+		'variable must be provided.'
+
+	[[ "$GITHUB_REF_TYPE" != 'branch' ]] && fatal 'This script can only' \
+		'push version updates to branches.'
+
+	[[ "$GITHUB_REF_NAME" != 'main' ]] && fatal 'This workflow can only' \
+		'run from branch '\''main'\''.'
+
+	for file in "${required_files[@]}"; do
+		[[ ! -f "$file" ]] && fatal "File $file is required for this" \
+			'workflow to run. Are you in the correct directory?'
+	done
+
+	[[ -z "$CLOUDFLARE_ACCOUNT_ID" ]] && fatal 'CLOUDFLARE_ACCOUNT_ID' \
+		'environment variable must be provided.'
+
+	[[ -z "$CLOUDFLARE_API_TOKEN" ]] && fatal 'CLOUDFLARE_API_TOKEN' \
+		'environment variable must be provided.'
+
+	info 'Suitable environment.'
+
+	return 0
+}
+
+check_key_change ()
+{
+	diff -q exogy.asc <(curl -fsSL keys.exo.gy) &> /dev/null
+
+	# If no changes, do nothing.
+	if ! (($?)); then
+		info 'Key has not changed - there is no need to update.'
+		return 1
+	fi
+
+	info 'Key has been modified. New version will be pushed.'
+	return 0
+}
+
+get_key_id ()
+{
+	gpg --with-colons --list-keys "$identity" |
+		awk -F: '$1 == "pub" { print $5 }'
+}
+
+import_key ()
+{
+	gpg --import ./exogy.asc || fatal 'Failed to import key file.'
+	key_id=$(get_key_id)
+
+	gpg -k "$key_id" &> /dev/null || fatal 'Failed to extract key ID.'
+}
+
+push_to_keyservers ()
+{
+	info 'Pushing to PGP keyservers.'
+
+	for server in "${keyservers[@]}"; do
+		gpg --keyserver "$server" --send-keys "$key_id" || warn \
+			"Failed to push to $server."
+	done
+}
+
+push_to_domain ()
+{
+	info 'Pushing to https://keys.exo.gy/ (Cloudflare Worker).'
+	mkdir -p ./deploy/public || fatal 'Failed to create deployment' \
+		'directory.'
+	cp ./scripts/assets/wrangler.jsonc ./deploy/ || fatal 'Failed to' \
+		'copy wrangler.jsonc file.'
+	cp ./scripts/assets/_headers ./deploy/public || fatal 'Failed to' \
+		'copy _headers file.'
+	cp ./exogy.asc ./deploy/public/index.html || fatal 'Failed to copy' \
+		'exogy.asc file.'
+
+	CLOUDFLARE_ACCOUNT_ID=$CLOUDFLARE_ACCOUNT_ID \
+		CLOUDFLARE_API_TOKEN=$CLOUDFLARE_API_TOKEN \
+		npx --yes 'wrangler@4.171.0' --cwd "$PWD/deploy" deploy ||
+		fatal 'Could not deploy new Worker version.'
+
+	info 'Key successfully pushed to https://keys.exo.gy/'
+}
+
+main ()
+{
+	info 'PUBLIC KEY UPDATE AND PUSH'
+	# Check the script is running in appropriate conditions.
+	check_environment
+
+	check_key_change || return 0
+
+	import_key
+	push_to_keyservers
+	push_to_domain
+
+	info 'Done updating public key.'
+
+	return 0
+}
+
+main

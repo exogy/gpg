@@ -1,0 +1,2 @@
+# Ignore the Cloudflare Workers deploy directory
+/deploy/
